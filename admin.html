@@ -853,6 +853,8 @@ const TL_COLS = ["uid","pid","phase","seq","slot","cell","condition","template",
       참가자가 보낸 요약(T_mean·A_rate·A_rate_1_10·A_rate_11_20·T_final·trials_done·T0·회차별 H/A/T)과 서버 회차 기록이 일치,
       같은 seq의 다른 완료 세션 없음. 하나라도 어긋나면 check_status = "점검 필요". */
 const CK_BEFORE = 10 * 60000, CK_AFTER = 30 * 60000;
+const phDigits = v => String(v ?? "").replace(/\D/g, "");
+const sessPhone = s => phDigits(s.phone || (s.pre || {}).phone || (partOf(s) || {}).phone);
 let SEQG = null;
 function seqGroups(){ const g = {}; SESS.forEach(x => { if (isMain(x) && x.seq != null) (g[String(x.seq)] = g[String(x.seq)] || []).push(x); }); return g; }
 function integOf(s, k, x){
@@ -928,9 +930,21 @@ function checkSession(s){
   if (grp.length > 1) warn.push(`같은 seq ${s.seq} 세션 ${grp.length}개(재발급·무효 처리 이력, 이 세션은 ${owner === 1 ? "현재 배정자" : "이전 배정자"})`);
   if (s.finished && !vd && grp.some(o => o.uid !== s.uid && o.finished && !voidOf(o.uid))) err.push(`같은 seq ${s.seq}를 다른 완료 세션과 함께 가짐`);
   if (vd) warn.push(`무효 처리됨(${vd})`);
+  // 같은 사람의 반복 참여: 전체 전화번호가 같은 다른 본실험 완료 세션(무효 처리 제외). 먼저 완료한 1건만 분석 대상, 뒤의 것은 점검 필요
+  if (isMain(s) && !isTest(s.pid)) {
+    const ph = sessPhone(s), mine = tsMs(s.created_at), fins = SESS.filter(o => o.uid !== s.uid && isMain(o) && o.finished && !voidOf(o.uid) && !isTest(o.pid));
+    const samePh = /^01\d{8,9}$/.test(ph) ? fins.filter(o => sessPhone(o) === ph) : [];
+    if (samePh.length) { const earlier = samePh.filter(o => tsMs(o.created_at) < mine);
+      if (s.finished && !vd && earlier.length) err.push(`같은 전화번호로 먼저 완료한 기록 있음(seq ${earlier.map(o => o.seq).join(",")}) — 반복 참여`);
+      else warn.push(`같은 전화번호의 다른 완료 기록(seq ${samePh.map(o => o.seq).join(",")})`); }
+    else if (s.pid) { const samePid = fins.filter(o => String(o.pid) === String(s.pid)); if (samePid.length) warn.push(`전화번호 뒷자리(참가번호)가 같은 다른 완료 기록(seq ${samePid.map(o => o.seq).join(",")}) — 전체 번호는 다름`); }
+  }
+  // 배정부터 완료까지 걸린 시간(90분 넘으면 그 사이 같은 seq가 다른 사람에게 재발급될 수 있음)
+  const durMin = Number.isFinite(start) && Number.isFinite(fin) ? Math.round((fin - start) / 6000) / 10 : "";
+  if (durMin !== "" && durMin > 90) warn.push(`배정부터 완료까지 ${durMin}분(90분 초과)`);
   if (isTest(s.pid)) warn.push("시험 참가(뒷자리 0000)");
   const r = { acc, excl, err, warn, srv, owner, grpN: grp.length, nDocs: Object.keys(docs).length, nValid: done.length,
-    status: err.length ? "점검 필요" : "ok", off_s: offKnown ? Math.round(off / 1000) : "",
+    status: err.length ? "점검 필요" : "ok", off_s: offKnown ? Math.round(off / 1000) : "", dur_min: durMin,
     analysis_ok: isMain(s) && !isTest(s.pid) && s.finished && !vd && !err.length ? 1 : 0 };
   if (STIM) CHECK.set(s.uid, r);
   return r;
@@ -939,9 +953,9 @@ function checkCols(s){
   const c = checkSession(s);
   return { check_status: c.status, analysis_ok: c.analysis_ok, check_errors: c.err.join(" | "), check_warnings: c.warn.join(" | "),
     trial_docs_n: c.nDocs, trials_valid_n: c.nValid, trials_excluded_n: c.excl.length, excluded_trials: c.excl.map(e => `${e.id}(${e.why}; ts_cue=${e.ts_cue})`).join(" | "),
-    seq_sessions_n: c.grpN || "", seq_owner: c.owner, clock_offset_s: c.off_s };
+    seq_sessions_n: c.grpN || "", seq_owner: c.owner, clock_offset_s: c.off_s, assign_to_finish_min: c.dur_min };
 }
-const CHECK_COLS = ["check_status","analysis_ok","check_errors","check_warnings","trial_docs_n","trials_valid_n","trials_excluded_n","excluded_trials","seq_sessions_n","seq_owner","clock_offset_s"];
+const CHECK_COLS = ["check_status","analysis_ok","check_errors","check_warnings","trial_docs_n","trials_valid_n","trials_excluded_n","excluded_trials","seq_sessions_n","seq_owner","clock_offset_s","assign_to_finish_min"];
 /* 내보내기 준비: 자극 자료 + 서버에서 회차 기록 새로 읽기 + 검증 */
 async function prepExport(btn, label){
   if (!STIM) STIM = await loadStimFromServer();
@@ -1185,6 +1199,7 @@ const CB = Object.assign({}, {
   trial_docs_n: "서버에 있는 이 세션의 회차 기록 문서 수(내보내기 직전 서버에서 새로 읽음)", trials_valid_n: "검증을 통과해 CSV에 넣은 회차 수(신뢰 응답까지 마친 회차)",
   trials_excluded_n: "검증에서 빠진 회차 기록 수(이 세션의 것이 아니라고 판단)", excluded_trials: "빠진 회차 기록과 사유·표시 시각(점검 보고서 CSV에 한 줄씩 자세히)",
   seq_sessions_n: "같은 seq를 가진 본실험 세션 수(2 이상 = 재발급·무효 처리 이력)", seq_owner: "현재 배정표에서 이 seq의 배정자(1) / 이전 배정자(0)",
+  assign_to_finish_min: "배정(시작 신뢰 응답)부터 결과 저장까지 걸린 시간(분). 90분이 넘으면 그 사이 같은 seq가 다른 참가자에게 재발급될 수 있음",
   clock_offset_s: "서버 시계 − 참가자 기기 시계(초, T0 시각으로 추정). 세션 시간 범위 확인에 보정값으로 사용", T0: "시작 전 신뢰(0~100)", rt_T0: "T0 응답시간(ms)", ts_T0: "T0 응답 시각",
   events_n: "진행 기록 수", practice_H_1: "연습1 선택(0=왼,1=오)", practice_rt_1: "연습1 확정까지 시간(ms)", practice_H_2: "연습2 선택", practice_rt_2: "연습2 확정까지 시간(ms)",
   comp_rt_1: "이해 확인 1차 소요(ms)", comp_rt_2: "이해 확인 2차 소요(ms)", back_pressed_n: "뒤로 가기 누른 횟수", visibility_hidden_n: "다른 앱·탭으로 벗어난 기록 수", net_error_n: "연결 오류 수", error_n: "처리 오류 수",
