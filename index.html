@@ -585,7 +585,7 @@ const THREE_READY = (async () => {
      동결 CSV를 한 번 올리면 서버(Firestore)에 저장되고, 보안 규칙이 단계별로만 내려줍니다.
    ===================================================================== */
 const CONFIG = {
-  appVersion: "v8.17.4",
+  appVersion: "v8.18",
   officialUrl: "https://minmins24.github.io/drone-experiment/",   // 참가자에게 보내는 실험 주소(파일로 열었을 때 이 주소로 안내)
   previewMode: false,   // true면 Claude 미리보기용(서버 대신 브라우저 안의 시험용 자료 사용, 저장 안 함)
   firebase: {
@@ -1314,7 +1314,7 @@ function stripe(group, x1, z1, x2, z2){
   const len = Math.hypot(x2-x1, z2-z1); const s = new THREE.Mesh(new THREE.PlaneGeometry(.12, len), mats().stripe);
   s.rotation.x = -Math.PI/2; s.rotation.z = -Math.atan2(x2-x1, -(z2-z1)); s.position.set((x1+x2)/2, .011, (z1+z2)/2); group.add(s);
 }
-function clearSeg(){ if (segGroup) { scene.remove(segGroup); segGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.material.map && o.userData.own) o.material.map.dispose(); }); } segGroup = new THREE.Group(); scene.add(segGroup); }
+function clearSeg(){ if (segGroup) { scene.remove(segGroup); segGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.userData.own) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); } }); } segGroup = new THREE.Group(); scene.add(segGroup); }
 /* 갈림길: 출발 (0,0) → -Z 방향 복도, z=-L 에서 좌우로 같은 모양의 길이 열림 */
 function buildJunction(label){
   clearSeg(); const g = segGroup, hw = GW/2, L = GL_L, m = mats();
@@ -1650,7 +1650,7 @@ if (INAPP && !PREVIEW) {
 // 앱 전환·화면 꺼짐 기록 (스마트폰에서 중간에 다른 앱으로 나간 횟수)
 let HIDDEN_N = 0;
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === "hidden") HIDDEN_N++; try { log("visibility", { value: document.visibilityState }); } catch (e) {} });
-function block(title, text){ $('blocked-title').textContent = title; $('blocked-text').textContent = text; show('s-blocked'); }
+function block(title, text){ try { wakeOff(); } catch (_) {} $('blocked-title').textContent = title; $('blocked-text').textContent = text; show('s-blocked'); }
 function showClosed(){ log("page", { note: "closed" }); S.leaveOK = true; GUARD = false; block("모집이 마감되었습니다", `준비한 참여 인원이 모두 찼습니다. 관심을 가져 주셔서 감사합니다. 문의: ${CONFIG.consent.contact}`); }
 
 /* 같은 브라우저의 두 탭(창)에서 동시에 진행하면(같은 익명 계정) 회차 기록이 서로 부딪혀 한쪽이 멈출 수 있음
@@ -1830,7 +1830,24 @@ $('b-consent').onclick = async () => {
 let GUARD = false, toastTimer;
 function toast(msg){ let t = $('toast'); if (!t) { t = document.createElement('div'); t.id = 'toast'; t.className = 'toast'; t.setAttribute('role', 'status'); document.body.appendChild(t); }
   t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 4000); }
+/* v8.18: 실험 중 화면 꺼짐 방지(Wake Lock). 휴대폰이 자동 잠금되면 앱 안 브라우저·아이폰은 페이지를 다시 불러오거나 3D를 해제할 수 있음.
+   지원하는 브라우저(안드로이드 Chrome·삼성 인터넷, 아이폰 Safari 16.4 이상, PC Chrome·Edge)에서만 켜지고, 지원하지 않으면 아무 일도 하지 않음.
+   다른 앱에 다녀오면 브라우저가 자동으로 풀기 때문에 돌아왔을 때(또는 다음 터치 때) 다시 켬. 결과 저장이 끝나면 끔 */
+let WL = null, WL_WANT = false, WL_BUSY = false, WL_FAILS = 0;
+async function wakeOn(){
+  WL_WANT = true;
+  if (WL || WL_BUSY || WL_FAILS >= 5 || !("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+  WL_BUSY = true;
+  try { WL = await navigator.wakeLock.request("screen"); WL.addEventListener("release", () => { WL = null; });
+    if (!S.wlLogged) { S.wlLogged = true; log("page", { note: "wakelock_on" }); } }
+  catch (e) { WL = null; WL_FAILS++; if (WL_FAILS === 1) { try { log("page", { note: "wakelock_fail:" + String((e && (e.name || e.message)) || e).slice(0, 60) }); } catch (_) {} } }
+  finally { WL_BUSY = false; }
+}
+function wakeOff(){ WL_WANT = false; const w = WL; WL = null; try { if (w) w.release(); } catch (_) {} }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && WL_WANT) wakeOn(); });
+document.addEventListener("pointerdown", () => { if (WL_WANT && !WL) wakeOn(); }, { passive: true, capture: true });   // 일부 브라우저는 터치 직후에만 허용
 function armLeaveGuard(){
+  wakeOn();
   if (GUARD || PREVIEW) return; GUARD = true;
   try { history.pushState({ exp: 1 }, ""); } catch (e) {}
   /* 안드로이드 Chrome은 사용자의 터치 없이 추가된 기록 항목을 '뒤로 가기'에서 건너뛸 수 있음 →
@@ -2174,6 +2191,7 @@ function cumBefore(n){ return n === 1 ? 0 : Number((S.trials[tid(n - 1)] || {}).
 async function runMain(startN){
   setPhase("task");
   for (let n = startN; n <= CONFIG.nTrials; n++) await runTrial(n);
+  await S.pendingT;   // 마지막 회차 신뢰 응답 저장이 끝난 뒤 사후 설문으로
   startPost();
 }
 async function runTrial(n, resumed = false){
@@ -2186,7 +2204,8 @@ async function runTrial(n, resumed = false){
   $('st-h').hidden = true;   // 경로 정보가 화면에 나온 뒤에 1단계 버튼을 보여 줌(그 전에 누를 수 있는 것처럼 보이지 않게)
   // 현재 회차의 공개 단서만 요청 (서버가 이전 회차 T 확정 전에는 거부). 갈림길까지 이동하는 동안 받아 둠
   const tc0 = performance.now();
-  const cueP = S.cues[t] ? Promise.resolve(S.cues[t]) : net("cue", () => BE.getCue(sess.template, t));
+  // v8.18: 이전 회차 신뢰(T) 저장은 화면 이동과 동시에 진행되고, 서버는 그 저장이 끝나야 이번 단서를 내려줌 → 저장이 끝나는 대로 이어서 요청
+  const cueP = S.cues[t] ? Promise.resolve(S.cues[t]) : Promise.resolve(S.pendingT).then(() => net("cue", () => BE.getCue(sess.template, t)));
   await sceneApproach(`배송 ${n}`, true);
   let cueSettled = false; cueP.then(() => cueSettled = true, () => cueSettled = true);
   await painted();
@@ -2198,7 +2217,7 @@ async function runTrial(n, resumed = false){
   await painted();   // 화면에 그려진 뒤부터 반응시간 측정
   const shownT = performance.now(), tsCue = isoLocal();
   log("cue", { trial: n, item_id: cue.item_id, net_ms: netCue, note: resumed ? "resumed" : "" });
-  let doc = S.trials[t] || null;
+  let doc = S.trials[t] || null, hSave = null;
 
   /* --- H --- */
   if (!doc) {
@@ -2210,9 +2229,10 @@ async function runTrial(n, resumed = false){
     const rec = { trial: n, template: sess.template, item_id: cue.item_id, H: g.value(), rt_H: Math.round(now - shownT),
       rt_H_first: Math.round(g.firstT() - shownT), ts_cue: tsCue, ts_H: isoLocal(), net_cue_ms: netCue, resumed: resumed ? 1 : 0 };
     // 이미 서버에 이 회차의 선택이 있으면(다른 탭·늦게 도착한 저장 등) 서버 값을 따름 — 같은 거부가 반복되어 멈추지 않게(v8.17.4)
-    let srvH = null;
-    await net("H", () => BE.createTrial(t, rec), { recover: async () => { const x = await BE.getTrial(t); if (x && "H" in x) { if (x.H !== rec.H) { srvH = x; log("error", { trial: n, note: "H_server_differs" }); } return true; } } });
-    doc = S.trials[t] = srvH ? Object.assign({}, srvH) : Object.assign({}, rec);
+    // v8.18: H 저장은 2단계(맡김 선택) 화면을 띄우는 것과 동시에 진행하고, 맡김 선택을 확정할 때 저장 완료를 확인(서버 순서 H→A는 그대로)
+    doc = S.trials[t] = Object.assign({}, rec);
+    hSave = Promise.resolve(S.pendingT).then(() => net("H", () => BE.createTrial(t, rec), { recover: async () => { const x = await BE.getTrial(t); if (x && "H" in x) { if (x.H !== rec.H) { log("error", { trial: n, note: "H_server_differs" }); Object.assign(doc, x); } return true; } } }));
+    hSave.catch(() => {});   // 실패는 아래에서 기다릴 때 처리(먼저 '처리되지 않은 오류'로 잡히지 않게)
     log("trial", { trial: n, item_id: cue.item_id, step: "H", value: rec.H, rt_ms: rec.rt_H });
   }
   $('st-h').hidden = true; $('st-h-locked').hidden = false; $('st-h-locked').textContent = `1단계 · 본인 선택: ${sideName(doc.H)}`;
@@ -2227,6 +2247,7 @@ async function runTrial(n, resumed = false){
     await new Promise(res => $('b-a').onclick = () => { if (g.value() !== null) res(); });
     g.lock(); $('b-a').disabled = true;
     const rec = { A: g.value(), rt_A: Math.round(performance.now() - aShown), rt_A_first: Math.round(g.firstT() - aShown), ts_A: isoLocal() };
+    if (hSave) await hSave;   // 1단계 저장이 끝나야 2단계를 저장할 수 있음(보통 이미 끝나 있음)
     let srvA = null;
     await net("A", () => BE.updateTrial(t, rec), { recover: async () => { const x = await BE.getTrial(t); if (x && "A" in x) { if (x.A !== rec.A) { srvA = x; log("error", { trial: n, note: "A_server_differs" }); } return true; } } });
     Object.assign(doc, srvA || rec);
@@ -2235,6 +2256,7 @@ async function runTrial(n, resumed = false){
   $('st-a').hidden = true; $('st-a-locked').hidden = false;
   $('st-a-locked').textContent = `2단계 · ${doc.A === 1 ? "드론의 선택에 맡김" : "내 선택 사용"}`;
 
+  if (hSave) await hSave;
   /* --- 결과 공개 (H·A 확정 후에만 서버가 내려줌) --- */
   const to0 = performance.now();
   const out = S.outcomes[t] || await net("outcome", () => BE.getOutcome(sess.template, sess.condition, t));
@@ -2269,10 +2291,12 @@ async function runTrial(n, resumed = false){
   $('b-t').disabled = true;
   const rec = { D, C, time_C: timeC, cum, T: sl.value(), rt_T: Math.round(performance.now() - rShown), ts_result: tsRes, ts_T: isoLocal(), net_out_ms: netOut };
   if (resumed) rec.resumed = 1;   // 이 회차 도중 새로고침·재접속이 있었음 (H 저장 후 끊긴 경우 포함)
-  let srvT = null;
-  await net("T", () => BE.updateTrial(t, rec), { recover: async () => { const x = await BE.getTrial(t); if (x && "T" in x) { if (x.T !== rec.T) { srvT = x; log("error", { trial: n, note: "T_server_differs" }); } return true; } } });
-  Object.assign(doc, srvT || rec);
+  // v8.18: T 저장은 다음 회차로 넘어가는 화면 이동과 동시에 진행. 다음 회차 단서 요청과 사후 설문 시작은 이 저장이 끝난 뒤에만
+  Object.assign(doc, rec);
+  S.pendingT = net("T", () => BE.updateTrial(t, rec), { recover: async () => { const x = await BE.getTrial(t); if (x && "T" in x) { if (x.T !== rec.T) { log("error", { trial: n, note: "T_server_differs" }); Object.assign(doc, x); } return true; } } });
+  S.pendingT.catch(() => {});
   log("trust", { trial: n, item_id: cue.item_id, step: "T", value: rec.T, rt_ms: rec.rt_T });
+  persistLocal();
   await sceneLeave();
 }
 
@@ -2288,7 +2312,7 @@ async function resume(){
     setPhase("task");
     await runTrial(n, true);
     for (let k = n + 1; k <= CONFIG.nTrials; k++) await runTrial(k);
-    startPost(); return;
+    await S.pendingT; startPost(); return;
   }
   if (S.postDone) { setPhase("debrief"); showDebrief(); return; }
   startPost(S.postIdx);
@@ -2491,7 +2515,7 @@ async function finish(){
     }
     busy = false; $('b-retry').disabled = false; $('b-retry').textContent = "다시 보내기";
     if (saved) {
-      window.onbeforeunload = null; S.leaveOK = true; GUARD = false; $('retry-row').hidden = true; clearInterval(timer);
+      window.onbeforeunload = null; S.leaveOK = true; GUARD = false; wakeOff(); $('retry-row').hidden = true; clearInterval(timer);
       endState(true);
       registerDonePhone();   // 끝까지 완료한 사람만 번호 등록(같은 번호 재참여 막기)
     } else {

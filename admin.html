@@ -153,6 +153,7 @@ td.na{color:#b0b6b1}
         <button class="btn" id="b-dl-codebook" title="전체(total) CSV의 열 이름과 뜻">열 설명(코드북) CSV</button>
         <button class="btn" id="b-dl-trials">회차 자료(trials_long) CSV</button>
         <button class="btn" id="b-dl-check" title="참가자마다 회차 기록이 바로 그 세션의 것인지, 20회가 다 있는지, 요약값과 맞는지 확인한 결과">점검 보고서 CSV</button>
+        <button class="btn" id="b-dl-drop" title="완료하지 않은 본실험 세션마다 어느 회차·단계에서 멈췄는지, 기기·브라우저·3D/2D, 네트워크 지연, 다시 접속 여부">이탈 진단 CSV</button>
         <button class="btn" id="b-dl-sess">세션 목록 CSV</button>
         <button class="btn" id="b-dl-sum">summary CSV</button>
         <button class="btn" id="b-dl-ev">events CSV</button>
@@ -1106,6 +1107,60 @@ $('b-dl-check').onclick = async () => {
     msg('data-msg', pr.need.length ? "err" : "ok", `점검 보고서: 세션 ${pr.ss.length}개(서버에서 새로 읽음 ${pr.reads.toLocaleString("ko-KR")}건).${pr.note}`);
   } catch (e) { msg('data-msg', "err", `만들지 못했습니다 (${e.code || e.message}).`); }
   finally { btn.disabled = false; btn.textContent = "점검 보고서 CSV"; }
+};
+/* v8.19: 이탈 진단 — 완료하지 않은 본실험 세션이 어디서 멈췄는지(서버에 남은 회차 기록만으로).
+   단계: 회차 기록의 마지막 저장 단계(H=본인 선택, A=맡김 선택, T=신뢰 응답)로 판단.
+   네트워크: 회차마다 경로 정보를 받는 데 걸린 시간(net_cue_ms)·결과를 받는 데 걸린 시간(net_out_ms). 완료자와 나란히 비교 */
+const median = xs => { const a = xs.filter(Number.isFinite).sort((x, y) => x - y); if (!a.length) return ""; const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+function dropDiag(s){
+  const c = checkSession(s), acc = c.acc, ks = Object.keys(acc).map(Number).sort((a, b) => a - b), k = ks.length ? ks[ks.length - 1] : 0, x = k ? acc[k] : null;
+  const step = !x ? "" : "T" in x ? "T" : "A" in x ? "A" : "H";
+  const stage = !k ? "1회차 본인 선택 전(시작 신뢰 응답 뒤 첫 경로 화면)"
+    : step === "T" ? (k >= 20 ? "20회 모두 마침 · 사후 설문 중" : `${k + 1}회차 본인 선택 전(경로 정보 화면)`)
+    : step === "A" ? `${k}회차 맡김 선택 뒤 · 신뢰 응답 전(결과 화면)` : `${k}회차 본인 선택 뒤 · 맡김 선택 전`;
+  const start = tsMs(s.created_at), off = Number(c.off_s) * 1000 || 0, tsv = [];
+  ks.forEach(i => ["ts_cue","ts_H","ts_A","ts_result","ts_T"].forEach(f => { const v = Date.parse(acc[i][f] || ""); if (Number.isFinite(v)) tsv.push(v + off); }));
+  const last = tsv.length ? Math.max(...tsv) : start;
+  const xs = ks.map(i => acc[i]), nc = xs.map(t => Number(t.net_cue_ms)).filter(Number.isFinite), no = xs.map(t => Number(t.net_out_ms)).filter(Number.isFinite);
+  const rH = xs.map(t => Number(t.rt_H)).filter(Number.isFinite);
+  return { stage, last_trial: k, last_step: step, trials_done: c.nValid,
+    minutes_in_task: Number.isFinite(last) && Number.isFinite(start) ? Math.round((last - start) / 6000) / 10 : "",
+    last_activity: Number.isFinite(last) ? new Date(last).toLocaleString("ko-KR") : "",
+    minutes_since: Number.isFinite(last) ? Math.round((Date.now() - last) / 60000) : "",
+    resumed_trials: xs.filter(t => Number(t.resumed) === 1).length,
+    net_cue_med: median(nc), net_cue_max: nc.length ? Math.max(...nc) : "", net_out_med: median(no), net_out_max: no.length ? Math.max(...no) : "",
+    slow_net_trials: xs.filter(t => Number(t.net_cue_ms) > 5000 || Number(t.net_out_ms) > 5000).length,
+    rt_H_med_s: rH.length ? Math.round(median(rH) / 100) / 10 : "" };
+}
+const DROP_COLS = ["uid","pid","seq","condition","template","app_version","status","alloc_void","seq_reissued","stage","last_trial","last_step","trials_done","minutes_in_task","last_activity","minutes_since",
+  "resumed_trials","net_cue_med","net_cue_max","net_out_med","net_out_max","slow_net_trials","rt_H_med_s","device","os_name","browser","screen_w","screen_h","orientation","view","check_status","check_errors"];
+$('b-dl-drop').onclick = async () => {
+  const btn = $('b-dl-drop'); btn.disabled = true; btn.textContent = "만드는 중…";
+  try {
+    const pr = await prepExport(btn);
+    const main = pr.ss.filter(s => isMain(s) && !isTest(s.pid)), drop = main.filter(s => !s.finished), done = main.filter(s => s.finished && !voidOf(s.uid));
+    const rows = drop.map(s => { const d = dropDiag(s), c = checkSession(s), sl = ALLOC && ALLOC.slots ? ALLOC.slots[String(s.seq)] : null;
+      return Object.assign({ uid: s.uid, pid: s.pid, seq: s.seq ?? "", condition: s.condition, template: s.template, app_version: s.app_version, status: sessStatus(s).status, alloc_void: voidOf(s.uid),
+        seq_reissued: sl ? Number(sl.u !== s.uid) : "", device: s.device ?? "", os_name: s.os_name ?? "", browser: s.browser ?? "", screen_w: s.screen_w ?? "", screen_h: s.screen_h ?? "", orientation: s.orientation ?? "",
+        view: s.view ?? "", check_status: c.status, check_errors: c.err.join(" | ") }, d); });
+    // 비교 기준: 완료자의 네트워크 지연
+    const doneNet = done.map(dropDiag);
+    rows.sort((a, b) => (a.last_trial - b.last_trial) || String(a.stage).localeCompare(String(b.stage)));
+    const sumRow = (label, ds) => ({ uid: "", pid: "", seq: "", condition: "", template: "", status: label, stage: `${ds.length}명`,
+      net_cue_med: median(ds.map(d => Number(d.net_cue_med))), net_out_med: median(ds.map(d => Number(d.net_out_med))), net_cue_max: median(ds.map(d => Number(d.net_cue_max))), net_out_max: median(ds.map(d => Number(d.net_out_max))),
+      slow_net_trials: ds.reduce((a, d) => a + (Number(d.slow_net_trials) || 0), 0), resumed_trials: ds.reduce((a, d) => a + (Number(d.resumed_trials) || 0), 0), rt_H_med_s: median(ds.map(d => Number(d.rt_H_med_s))) });
+    rows.push({}, sumRow("[비교] 미완료 전체(진행 중 포함, 중앙값)", rows.filter(r => r.uid)), sumRow("[비교] 완료자 전체(중앙값)", doneNet));
+    // 기기·브라우저·3D/2D별 이탈 비율
+    const grp = key => { const g = {}; main.filter(s => !voidOf(s.uid)).forEach(s => { const v = key(s) || "(없음)"; g[v] = g[v] || { n: 0, d: 0 }; g[v].n++; if (!s.finished) g[v].d++; }); return g; };
+    for (const [lab, key] of [["기기", s => s.device], ["운영체제", s => s.os_name], ["브라우저", s => s.browser], ["화면", s => s.view]])
+      for (const [v, o] of Object.entries(grp(key)).sort((a, b) => b[1].n - a[1].n)) rows.push({ status: `[비율] ${lab}: ${v}`, stage: `이탈 ${o.d} / 전체 ${o.n} (${Math.round(o.d / o.n * 100)}%)` });
+    save(`dropout_diag_${stampNow()}.csv`, DROP_COLS, rows);
+    const by = {}; rows.filter(r => r.uid).forEach(r => { const k = r.last_trial === 0 ? "1회차 전" : r.last_step === "T" && r.last_trial >= 20 ? "사후 설문 중" : r.last_step === "T" ? "경로 화면(다음 선택 전)" : r.last_step === "A" ? "결과 화면(신뢰 응답 전)" : "맡김 선택 전"; by[k] = (by[k] || 0) + 1; });
+    const dn = (ds, f) => median(ds.map(d => Number(d[f])));
+    msg('data-msg', "ok", `이탈 진단: 완료하지 않은 본실험 세션 ${rows.filter(r => r.uid).length}개 — 멈춘 단계 ${Object.entries(by).map(([k, v]) => `${k} ${v}`).join(", ") || "없음"}. ` +
+      `경로 정보 받기 지연 중앙값: 이탈자 ${dn(rows.filter(r => r.uid), "net_cue_med")}ms / 완료자 ${dn(doneNet, "net_cue_med")}ms, 결과 받기: 이탈자 ${dn(rows.filter(r => r.uid), "net_out_med")}ms / 완료자 ${dn(doneNet, "net_out_med")}ms. 기기·브라우저별 비율은 CSV 아래쪽에 있습니다.`);
+  } catch (e) { msg('data-msg', "err", `만들지 못했습니다 (${e.code || e.message}).`); }
+  finally { btn.disabled = false; btn.textContent = "이탈 진단 CSV"; }
 };
 /* 열 설명(코드북) */
 const CB = Object.assign({}, {
