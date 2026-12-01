@@ -855,6 +855,7 @@ const TL_COLS = ["uid","pid","phase","seq","slot","cell","condition","template",
 const CK_BEFORE = 10 * 60000, CK_AFTER = 30 * 60000;
 const phDigits = v => String(v ?? "").replace(/\D/g, "");
 const sessPhone = s => phDigits(s.phone || (s.pre || {}).phone || (partOf(s) || {}).phone);
+const demoKey = s => { const p = s.pre || (partOf(s) || {}).summary || {}; const k = ["age", "gender", "edu", "exp_drone"].map(f => p[f] ?? ""); return k.every(v => v === "") ? "" : k.join("|"); };
 let SEQG = null;
 function seqGroups(){ const g = {}; SESS.forEach(x => { if (isMain(x) && x.seq != null) (g[String(x.seq)] = g[String(x.seq)] || []).push(x); }); return g; }
 function integOf(s, k, x){
@@ -937,7 +938,14 @@ function checkSession(s){
     if (samePh.length) { const earlier = samePh.filter(o => tsMs(o.created_at) < mine);
       if (s.finished && !vd && earlier.length) err.push(`같은 전화번호로 먼저 완료한 기록 있음(seq ${earlier.map(o => o.seq).join(",")}) — 반복 참여`);
       else warn.push(`같은 전화번호의 다른 완료 기록(seq ${samePh.map(o => o.seq).join(",")})`); }
-    else if (s.pid) { const samePid = fins.filter(o => String(o.pid) === String(s.pid)); if (samePid.length) warn.push(`전화번호 뒷자리(참가번호)가 같은 다른 완료 기록(seq ${samePid.map(o => o.seq).join(",")}) — 전체 번호는 다름`); }
+    else if (s.pid) { const samePid = fins.filter(o => String(o.pid) === String(s.pid));
+      if (samePid.length) { const sameDemo = samePid.filter(o => demoKey(o) && demoKey(o) === demoKey(s));
+        warn.push(`전화번호 뒷자리(참가번호)가 같은 다른 완료 기록(seq ${samePid.map(o => o.seq).join(",")}) — 전체 번호는 다름` +
+          (!demoKey(s) ? "" : sameDemo.length ? ` · seq ${sameDemo.map(o => o.seq).join(",")}와 나이·성별·학력·드론 경험까지 같음(같은 사람일 가능성, 직접 확인)` : " · 나이·성별·학력·드론 경험이 달라 다른 사람으로 보임")); } }
+    // 사전 노출: 같은 전화번호로 먼저 시작했다가 끝내지 않은 세션이 있으면, 이 완료 기록은 과제를 미리 경험한 상태
+    const prior = /^01\d{8,9}$/.test(ph) ? SESS.filter(o => o.uid !== s.uid && isMain(o) && !isTest(o.pid) && !o.finished && sessPhone(o) === ph && tsMs(o.created_at) < mine) : [];
+    if (s.finished && prior.length) { const nT = Math.max(...prior.map(o => Object.values(TRIALS[o.uid] || {}).filter(x => "T" in x).length));
+      (nT >= 1 ? err : warn).push(`같은 전화번호로 먼저 시작했다가 그만둔 기록(seq ${prior.map(o => o.seq).join(",")}, 최대 ${nT}회 진행) — 과제 사전 노출`); }
   }
   // 배정부터 완료까지 걸린 시간(90분 넘으면 그 사이 같은 seq가 다른 사람에게 재발급될 수 있음)
   const durMin = Number.isFinite(start) && Number.isFinite(fin) ? Math.round((fin - start) / 6000) / 10 : "";
