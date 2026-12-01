@@ -1132,15 +1132,22 @@ function dropDiag(s){
     slow_net_trials: xs.filter(t => Number(t.net_cue_ms) > 5000 || Number(t.net_out_ms) > 5000).length,
     rt_H_med_s: rH.length ? Math.round(median(rH) / 100) / 10 : "" };
 }
-const DROP_COLS = ["uid","pid","seq","condition","template","app_version","status","alloc_void","seq_reissued","stage","last_trial","last_step","trials_done","minutes_in_task","last_activity","minutes_since",
+const digits = v => String(v ?? "").replace(/\D/g, "");
+const phoneOfSess = s => digits(s.phone || (s.pre || {}).phone || (partOf(s) || {}).phone);
+const DROP_COLS = ["uid","pid","seq","condition","template","app_version","status","alloc_void","seq_reissued","later_completed","later_completed_seq","later_completed_at","stage","last_trial","last_step","trials_done","minutes_in_task","last_activity","minutes_since",
   "resumed_trials","net_cue_med","net_cue_max","net_out_med","net_out_max","slow_net_trials","rt_H_med_s","device","os_name","browser","screen_w","screen_h","orientation","view","check_status","check_errors"];
 $('b-dl-drop').onclick = async () => {
   const btn = $('b-dl-drop'); btn.disabled = true; btn.textContent = "만드는 중…";
   try {
     const pr = await prepExport(btn);
     const main = pr.ss.filter(s => isMain(s) && !isTest(s.pid)), drop = main.filter(s => !s.finished), done = main.filter(s => s.finished && !voidOf(s.uid));
+    // 같은 사람이 다른 브라우저·기기에서 처음부터 다시 해서 완료했는지: 전화번호(없으면 참가번호)가 같은 완료 세션
+    const doneAll = pr.ss.filter(x => isMain(x) && x.finished);
+    const laterOf = s => { const ph = phoneOfSess(s), byPh = /^01\d{8,9}$/.test(ph) ? doneAll.filter(x => x.uid !== s.uid && phoneOfSess(x) === ph) : [];
+      const byPid = byPh.length ? [] : doneAll.filter(x => x.uid !== s.uid && s.pid && String(x.pid) === String(s.pid));
+      const m = byPh[0] || byPid[0]; return m ? { later_completed: byPh.length ? "전화번호 같음" : "참가번호만 같음(확인 필요)", later_completed_seq: m.seq ?? "", later_completed_at: tsKo(m.created_at) } : { later_completed: "", later_completed_seq: "", later_completed_at: "" }; };
     const rows = drop.map(s => { const d = dropDiag(s), c = checkSession(s), sl = ALLOC && ALLOC.slots ? ALLOC.slots[String(s.seq)] : null;
-      return Object.assign({ uid: s.uid, pid: s.pid, seq: s.seq ?? "", condition: s.condition, template: s.template, app_version: s.app_version, status: sessStatus(s).status, alloc_void: voidOf(s.uid),
+      return Object.assign({ uid: s.uid, pid: s.pid, seq: s.seq ?? "", condition: s.condition, template: s.template, app_version: s.app_version, status: sessStatus(s).status, alloc_void: voidOf(s.uid), ...laterOf(s),
         seq_reissued: sl ? Number(sl.u !== s.uid) : "", device: s.device ?? "", os_name: s.os_name ?? "", browser: s.browser ?? "", screen_w: s.screen_w ?? "", screen_h: s.screen_h ?? "", orientation: s.orientation ?? "",
         view: s.view ?? "", check_status: c.status, check_errors: c.err.join(" | ") }, d); });
     // 비교 기준: 완료자의 네트워크 지연
@@ -1157,7 +1164,8 @@ $('b-dl-drop').onclick = async () => {
     save(`dropout_diag_${stampNow()}.csv`, DROP_COLS, rows);
     const by = {}; rows.filter(r => r.uid).forEach(r => { const k = r.last_trial === 0 ? "1회차 전" : r.last_step === "T" && r.last_trial >= 20 ? "사후 설문 중" : r.last_step === "T" ? "경로 화면(다음 선택 전)" : r.last_step === "A" ? "결과 화면(신뢰 응답 전)" : "맡김 선택 전"; by[k] = (by[k] || 0) + 1; });
     const dn = (ds, f) => median(ds.map(d => Number(d[f])));
-    msg('data-msg', "ok", `이탈 진단: 완료하지 않은 본실험 세션 ${rows.filter(r => r.uid).length}개 — 멈춘 단계 ${Object.entries(by).map(([k, v]) => `${k} ${v}`).join(", ") || "없음"}. ` +
+    const again = rows.filter(r => r.uid && r.later_completed).length;
+    msg('data-msg', "ok", `이탈 진단: 완료하지 않은 본실험 세션 ${rows.filter(r => r.uid).length}개(그중 같은 사람이 다시 해서 완료한 것으로 보이는 기록 ${again}개) — 멈춘 단계 ${Object.entries(by).map(([k, v]) => `${k} ${v}`).join(", ") || "없음"}. ` +
       `경로 정보 받기 지연 중앙값: 이탈자 ${dn(rows.filter(r => r.uid), "net_cue_med")}ms / 완료자 ${dn(doneNet, "net_cue_med")}ms, 결과 받기: 이탈자 ${dn(rows.filter(r => r.uid), "net_out_med")}ms / 완료자 ${dn(doneNet, "net_out_med")}ms. 기기·브라우저별 비율은 CSV 아래쪽에 있습니다.`);
   } catch (e) { msg('data-msg', "err", `만들지 못했습니다 (${e.code || e.message}).`); }
   finally { btn.disabled = false; btn.textContent = "이탈 진단 CSV"; }
