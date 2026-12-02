@@ -585,7 +585,7 @@ const THREE_READY = (async () => {
      동결 CSV를 한 번 올리면 서버(Firestore)에 저장되고, 보안 규칙이 단계별로만 내려줍니다.
    ===================================================================== */
 const CONFIG = {
-  appVersion: "v8.18",
+  appVersion: "v8.18.1",
   officialUrl: "https://minmins24.github.io/drone-experiment/",   // 참가자에게 보내는 실험 주소(파일로 열었을 때 이 주소로 안내)
   previewMode: false,   // true면 Claude 미리보기용(서버 대신 브라우저 안의 시험용 자료 사용, 저장 안 함)
   firebase: {
@@ -962,7 +962,7 @@ function makeFirebaseBackend(){
     try { return await withTimeout(sdkFn(), ms); }
     catch (e) { const code = String((e && (e.code || e.message)) || "error"); if (!STALL_RE.test(code)) throw e; setRestMode(label + ":" + code); return await restFn(); }
   }
-  async function getOne(...segs){ return dual("read:" + segs[0], async () => { const s = await F.fs.getDoc(d(...segs)); return s.exists() ? s.data() : null; }, () => restGet(segs), 8000); }
+  async function getOne(...segs){ return dual("read:" + segs[0], async () => { const s = await (F.fs.getDocFromServer || F.fs.getDoc)(d(...segs)); return s.exists() ? s.data() : null; }, () => restGet(segs), 8000); }   // v8.18.1: 기기 사본이 아닌 서버 값
   // 쓰기 묶음(원자적): ops = [["set"|"update", [경로...], 데이터], ...]
   const commitOps = (label, ops) => dual(label,
     () => { const b = F.fs.writeBatch(F.db); ops.forEach(([op, segs, data]) => op === "set" ? b.set(d(...segs), data) : b.update(d(...segs), data)); return b.commit(); },
@@ -1069,8 +1069,11 @@ function makeFirebaseBackend(){
       return Object.assign({}, sess, { created_at: null });
     },
     setT0: v => commitOps("T0", [["update", ["sessions", api.uid], v]]),
-    listTrials: () => dual("list", async () => { const q = await F.fs.getDocs(F.fs.collection(F.db, "sessions", api.uid, "trials")); const o = {}; q.forEach(x => o[x.id] = x.data()); return o; },
+    // v8.18.1: 반드시 서버에서 읽음. 라이브러리의 getDocs는 연결이 '오프라인'으로 판정되면 오류 없이 기기 사본(새로고침 뒤에는 빈 목록)을 돌려줌
+    // → getDocsFromServer는 그때 'unavailable' 오류를 내므로 REST(서버 직접)로 넘어감
+    listTrials: () => dual("list", async () => { const q = await (F.fs.getDocsFromServer || F.fs.getDocs)(F.fs.collection(F.db, "sessions", api.uid, "trials")); const o = {}; q.forEach(x => o[x.id] = x.data()); return o; },
       () => restList(["sessions", api.uid, "trials"]), 12000),
+    listTrialsRest: () => restList(["sessions", api.uid, "trials"]),
     async getTrial(t){ return await getOne("sessions", api.uid, "trials", t); },
     async getCue(tpl, t){ const x = await getOne("cues", tpl, "t", t); if (!x) throw Object.assign(new Error("no_cue"), { code: "no_cue" }); return x; },
     async getOutcome(tpl, cond, t){ const x = await getOne("outcomes", tpl, "c", cond, "t", t); if (!x) throw Object.assign(new Error("no_outcome"), { code: "no_outcome" }); return x; },
@@ -1161,6 +1164,7 @@ function makeMockBackend(){
     },
     async setT0(v){ await net(); const s = st.sessions[api.uid]; if (!s || "T0" in s) throw deny("t0"); Object.assign(s, v); persist(); },
     async listTrials(){ await net(); return JSON.parse(JSON.stringify(st.trials[api.uid] || {})); },
+    async listTrialsRest(){ await net(); return JSON.parse(JSON.stringify(st.trials[api.uid] || {})); },
     async getTrial(t){ await net(); const x = (st.trials[api.uid] || {})[t]; return x ? Object.assign({}, x) : null; },
     async getCue(tpl, t){ await net(); const s = st.sessions[api.uid], tr = st.trials[api.uid] || {};
       if (!s || s.template !== tpl) throw deny("cue_tpl");
@@ -2461,7 +2465,19 @@ function baseRecord(condOverride){
 async function finish(){
   S.phase = "end"; log("page", { note: "end" });
   // 모든 회차의 결과를 서버에서 다시 읽어 요약 (화면 기록이 아닌 서버 기록이 기준)
-  S.trials = await net("list_final", () => BE.listTrials());
+  // v8.18.1: 서버 목록에 20회(신뢰 응답까지)가 모두 있는지 확인. 모자라면 REST로 다시 읽고, 그래도 모자라면 이 화면에서 저장 완료를 확인한 값으로 보충
+  //  (사후 설문은 마지막 회차 저장이 끝난 뒤에만 시작되므로 서버에는 20회가 있어야 정상. 빈 요약이 조용히 저장되는 일을 막음)
+  const nDone = L => Object.values(L || {}).filter(x => x && "T" in x).length, local = S.trials || {};
+  let L = await net("list_final", () => BE.listTrials());
+  for (let k = 0; nDone(L) < CONFIG.nTrials && k < 4; k++) {
+    log("error", { note: `list_final_incomplete:${nDone(L)}` });
+    await new Promise(r => setTimeout(r, 1500));
+    L = await net("list_final_rest", () => (BE.listTrialsRest || BE.listTrials)());
+  }
+  if (nDone(L) < CONFIG.nTrials) { let add = 0;
+    for (const [t, x] of Object.entries(local)) if (x && "T" in x && !(L[t] && "T" in L[t])) { L[t] = x; add++; }
+    log("error", { note: `list_final_merged_local:${add}` }); }
+  S.trials = L;
   for (let n = 1; n <= CONFIG.nTrials; n++) { const t = tid(n);
     if (!S.cues[t]) S.cues[t] = await net("cue_final", () => BE.getCue(S.session.template, t));
     if (!S.outcomes[t]) S.outcomes[t] = await net("outcome_final", () => BE.getOutcome(S.session.template, S.session.condition, t)); }

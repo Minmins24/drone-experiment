@@ -915,7 +915,10 @@ function checkSession(s){
   const vals = (key, a = 1, b = 20) => done.filter(k => k >= a && k <= b).map(k => Number(acc[k][key]));
   const srv = { trials_done: done.length, T_mean: r4(mean(vals("T"))), A_rate: r4(mean(vals("A"))), A_rate_1_10: r4(mean(vals("A", 1, 10))), A_rate_11_20: r4(mean(vals("A", 11, 20))),
     T_final: done.length === 20 ? acc[20].T : "" };
-  if (sm) {
+  // v8.18.1: 참가자 화면이 마지막 저장 때 회차 목록을 빈 채로 받아(오프라인 판정 + 새로고침) 요약의 회차 값만 비어 있는 경우 → 서버 회차 기록으로 다시 계산해 CSV에 채움
+  const smEmpty = !!sm && Number(sm.trials_done || 0) === 0 && (sm.T_mean === "" || sm.T_mean == null) && done.length > 0;
+  if (smEmpty) warn.push(`참가자가 보낸 요약의 회차 값이 비어 있음(마지막 저장 때 회차 목록을 읽지 못함) → 서버 회차 기록 ${done.length}개로 다시 계산해 채움`);
+  if (sm && !smEmpty) {
     const diff = Object.keys(srv).filter(c => sm[c] !== undefined && !numEq(sm[c], srv[c]));
     if (diff.length) err.push(`요약값 불일치(${diff.map(c => `${c}: 요약 ${sm[c]} / 서버 ${srv[c]}`).join(", ")})`);
     if (sm.T0 !== undefined && s.T0 !== undefined && !numEq(sm.T0, s.T0)) err.push(`T0 불일치(요약 ${sm.T0} / 서버 ${s.T0})`);
@@ -923,7 +926,7 @@ function checkSession(s){
     if (tv.length) err.push(`회차별 값 불일치 ${tv.length}개(${tv.slice(0, 12).join(",")}${tv.length > 12 ? "…" : ""})`);
     if (sm.template !== undefined && sm.template !== s.template) err.push(`요약 템플릿 다름(${sm.template})`);
     if (sm.condition !== undefined && sm.condition !== s.condition) err.push(`요약 조건 다름(${sm.condition})`);
-  } else if (p) warn.push("결과 문서에 요약이 없음");
+  } else if (p && !sm) warn.push("결과 문서에 요약이 없음");
   if (p && p.seq != null && s.seq != null && Number(p.seq) !== Number(s.seq)) err.push(`결과 문서 seq 다름(${p.seq})`);
   // 같은 seq
   const grp = isMain(s) && s.seq != null ? (SEQG[String(s.seq)] || []) : [], vd = voidOf(s.uid);
@@ -951,7 +954,10 @@ function checkSession(s){
   const durMin = Number.isFinite(start) && Number.isFinite(fin) ? Math.round((fin - start) / 6000) / 10 : "";
   if (durMin !== "" && durMin > 90) warn.push(`배정부터 완료까지 ${durMin}분(90분 초과)`);
   if (isTest(s.pid)) warn.push("시험 참가(뒷자리 0000)");
-  const r = { acc, excl, err, warn, srv, owner, grpN: grp.length, nDocs: Object.keys(docs).length, nValid: done.length,
+  if (smEmpty) { if (sm.T0 !== undefined && sm.T0 !== "" && s.T0 !== undefined && !numEq(sm.T0, s.T0)) err.push(`T0 불일치(요약 ${sm.T0} / 서버 ${s.T0})`);
+    if (sm.template !== undefined && sm.template !== s.template) err.push(`요약 템플릿 다름(${sm.template})`);
+    if (sm.condition !== undefined && sm.condition !== s.condition) err.push(`요약 조건 다름(${sm.condition})`); }
+  const r = { acc, excl, err, warn, srv, owner, recomputed: smEmpty, grpN: grp.length, nDocs: Object.keys(docs).length, nValid: done.length,
     status: err.length ? "점검 필요" : "ok", off_s: offKnown ? Math.round(off / 1000) : "", dur_min: durMin,
     analysis_ok: isMain(s) && !isTest(s.pid) && s.finished && !vd && !err.length ? 1 : 0 };
   if (STIM) CHECK.set(s.uid, r);
@@ -1079,6 +1085,10 @@ function totalRows(){
   for (const s of visibleSess()) {
     const p = partOf(s); if (p) usedParts.add(p.id);
     const base = Object.assign({}, p ? partRec(p) : { has_summary: 0 }, sesRec(s));   // 서버 세션 값 우선(배정·T0)
+    if (p) { const ck = checkSession(s);   // v8.18.1: 요약의 회차 값이 비어 있으면 서버 회차 기록으로 다시 계산한 값으로 채움
+      if (ck.recomputed) { Object.assign(base, ck.srv, { summary_trials_source: "server_recomputed",
+        research_data_complete: base.pre_data_status === "complete" && base.post_data_status === "complete" && ck.srv.trials_done === 20 && Number.isInteger(Number(s.T0)) ? 1 : 0 }); }
+      else base.summary_trials_source = "participant"; }
     const trs = trialRowsFor(s);
     if (!trs.length) rows.push(Object.assign({}, base));
     trs.forEach(t => { const o = Object.assign({}, base); TRIAL_ONLY.forEach(c => o[c] = t[c]); rows.push(o); });
@@ -1207,6 +1217,7 @@ const CB = Object.assign({}, {
   trial_docs_n: "서버에 있는 이 세션의 회차 기록 문서 수(내보내기 직전 서버에서 새로 읽음)", trials_valid_n: "검증을 통과해 CSV에 넣은 회차 수(신뢰 응답까지 마친 회차)",
   trials_excluded_n: "검증에서 빠진 회차 기록 수(이 세션의 것이 아니라고 판단)", excluded_trials: "빠진 회차 기록과 사유·표시 시각(점검 보고서 CSV에 한 줄씩 자세히)",
   seq_sessions_n: "같은 seq를 가진 본실험 세션 수(2 이상 = 재발급·무효 처리 이력)", seq_owner: "현재 배정표에서 이 seq의 배정자(1) / 이전 배정자(0)",
+  summary_trials_source: "요약의 회차 값(trials_done·T_mean·A_rate·T_final 등) 출처: participant=참가자 화면이 계산해 보낸 값(서버 기록과 일치 확인됨), server_recomputed=참가자 요약이 비어 있어 서버 회차 기록으로 다시 계산한 값",
   assign_to_finish_min: "배정(시작 신뢰 응답)부터 결과 저장까지 걸린 시간(분). 90분이 넘으면 그 사이 같은 seq가 다른 참가자에게 재발급될 수 있음",
   clock_offset_s: "서버 시계 − 참가자 기기 시계(초, T0 시각으로 추정). 세션 시간 범위 확인에 보정값으로 사용", T0: "시작 전 신뢰(0~100)", rt_T0: "T0 응답시간(ms)", ts_T0: "T0 응답 시각",
   events_n: "진행 기록 수", practice_H_1: "연습1 선택(0=왼,1=오)", practice_rt_1: "연습1 확정까지 시간(ms)", practice_H_2: "연습2 선택", practice_rt_2: "연습2 확정까지 시간(ms)",
